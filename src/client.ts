@@ -10,6 +10,7 @@ import {
 import { DynamicRegistryError, FiregraphError, QuerySafetyError } from './errors.js';
 import type { BackendCapabilities, StorageBackend, WritableRecord } from './internal/backend.js';
 import { NODE_RELATION } from './internal/constants.js';
+import { stripUndefinedProperties } from './internal/normalize.js';
 import { assertNoDeleteSentinels, flattenPatch } from './internal/write-plan.js';
 import type { MigrationResult } from './migration.js';
 import { migrateRecord, migrateRecords } from './migration.js';
@@ -243,7 +244,7 @@ export class GraphClientImpl implements CoreGraphClient, DynamicGraphMethods {
     const doWriteBack = async () => {
       try {
         await this.backend.updateDoc(docId, {
-          replaceData: result.record.data as Record<string, unknown>,
+          replaceData: stripUndefinedProperties(result.record.data as Record<string, unknown>),
           v: result.record.v,
         });
       } catch (err: unknown) {
@@ -356,7 +357,7 @@ export class GraphClientImpl implements CoreGraphClient, DynamicGraphMethods {
     }
     const backend = this.getBackendForType(aType);
     const docId = computeNodeDocId(uid);
-    const record = buildWritableNodeRecord(aType, uid, data);
+    const record = buildWritableNodeRecord(aType, uid, stripUndefinedProperties(data));
     if (registry) {
       const entry = registry.lookup(aType, NODE_RELATION, aType);
       if (entry?.schemaVersion && entry.schemaVersion > 0) {
@@ -382,7 +383,14 @@ export class GraphClientImpl implements CoreGraphClient, DynamicGraphMethods {
     }
     const backend = this.getBackendForType(aType);
     const docId = computeEdgeDocId(aUid, axbType, bUid);
-    const record = buildWritableEdgeRecord(aType, aUid, axbType, bType, bUid, data);
+    const record = buildWritableEdgeRecord(
+      aType,
+      aUid,
+      axbType,
+      bType,
+      bUid,
+      stripUndefinedProperties(data),
+    );
     if (registry) {
       const entry = registry.lookup(aType, axbType, bType);
       if (entry?.schemaVersion && entry.schemaVersion > 0) {

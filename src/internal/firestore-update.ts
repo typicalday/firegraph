@@ -30,6 +30,8 @@ import { FieldPath, FieldValue } from '@google-cloud/firestore';
 
 import { deserializeFirestoreTypes } from '../serialization.js';
 import type { UpdatePayload } from './backend.js';
+import { isPlainObject, stripUndefinedProperties } from './normalize.js';
+import { isTaggedValue } from './serialization-tag.js';
 import { assertSafePath, assertUpdatePayloadExclusive } from './write-plan.js';
 
 /**
@@ -40,6 +42,68 @@ import { assertSafePath, assertUpdatePayloadExclusive } from './write-plan.js';
  */
 export type FirestoreUpdateArgs = [string | FieldPath, unknown, ...unknown[]];
 
+/**
+ * Recursively reconstruct tagged Firestore types inside `replaceData` while
+ * omitting own enumerable `undefined`-valued plain-object properties and
+ * preserving non-plain JS objects (`Date`, `Uint8Array`, real Firestore
+ * instances, custom classes) by exact reference without mutating caller input.
+ */
+function normalizeReplaceData(
+  value: unknown,
+  db: Firestore,
+  seen: Set<object> | undefined,
+): unknown {
+  if (value === null || typeof value !== 'object') return value;
+
+  if (Array.isArray(value)) {
+    if (seen?.has(value)) return value;
+    const nextSeen = seen ?? new Set<object>();
+    nextSeen.add(value);
+    try {
+      const out = new Array<unknown>(value.length);
+      for (let i = 0; i < value.length; i++) {
+        if (!(i in value)) continue;
+        out[i] = normalizeReplaceData(value[i], db, nextSeen);
+      }
+      return out;
+    } finally {
+      nextSeen.delete(value);
+    }
+  }
+
+  if (isTaggedValue(value)) {
+    return deserializeFirestoreTypes({ v: value }, db).v;
+  }
+
+  if (!isPlainObject(value)) return value;
+  if (seen?.has(value)) return value;
+
+  const nextSeen = seen ?? new Set<object>();
+  nextSeen.add(value);
+  try {
+    const isNullProto = Object.getPrototypeOf(value) === null;
+    const out: Record<string, unknown> = isNullProto ? Object.create(null) : {};
+    for (const key of Object.keys(value)) {
+      const propVal = value[key];
+      if (propVal === undefined) continue;
+      const normalized = normalizeReplaceData(propVal, db, nextSeen);
+      if (!isNullProto && key === '__proto__') {
+        Object.defineProperty(out, '__proto__', {
+          value: normalized,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        out[key] = normalized;
+      }
+    }
+    return out;
+  } finally {
+    nextSeen.delete(value);
+  }
+}
+
 export function buildFirestoreUpdateArgs(
   update: UpdatePayload,
   db: Firestore,
@@ -48,11 +112,15 @@ export function buildFirestoreUpdateArgs(
   const args: unknown[] = [];
 
   if (update.replaceData) {
-    args.push('data', deserializeFirestoreTypes(update.replaceData, db));
+    args.push('data', normalizeReplaceData(update.replaceData, db, undefined));
   } else if (update.dataOps) {
     for (const op of update.dataOps) {
       assertSafePath(op.path);
-      args.push(new FieldPath('data', ...op.path), op.delete ? FieldValue.delete() : op.value);
+      if (!op.delete && op.value === undefined) continue;
+      args.push(
+        new FieldPath('data', ...op.path),
+        op.delete ? FieldValue.delete() : stripUndefinedProperties(op.value),
+      );
     }
   }
 

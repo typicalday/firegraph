@@ -25,6 +25,7 @@ import type {
 } from '../types.js';
 import type { UpdatePayload, WritableRecord, WriteMode } from './backend.js';
 import { NODE_RELATION } from './constants.js';
+import { stripUndefinedProperties } from './normalize.js';
 import {
   compileDataOpsExpr,
   isFirestoreSpecialType,
@@ -630,6 +631,7 @@ export function compileSet(
   // Firestore special types or drop a DELETE_FIELD sentinel that
   // JSON.stringify would erase.
   assertJsonSafePayload(record.data, BACKEND_LABEL);
+  const normalizedData = stripUndefinedProperties(record.data ?? {});
   if (mode === 'replace') {
     const sql = `INSERT OR REPLACE INTO ${quoteIdent(table)} (
       doc_id, a_type, a_uid, axb_type, b_type, b_uid, data, v, created_at, updated_at
@@ -641,7 +643,7 @@ export function compileSet(
       record.axbType,
       record.bType,
       record.bUid,
-      JSON.stringify(record.data ?? {}),
+      JSON.stringify(normalizedData),
       record.v ?? null,
       nowMillis,
       nowMillis,
@@ -656,13 +658,13 @@ export function compileSet(
     record.axbType,
     record.bType,
     record.bUid,
-    JSON.stringify(record.data ?? {}),
+    JSON.stringify(normalizedData),
     record.v ?? null,
     nowMillis,
     nowMillis,
   ];
 
-  const ops = flattenPatch(record.data ?? {});
+  const ops = flattenPatch(normalizedData);
   const updateParams: unknown[] = [];
   const dataExpr =
     compileDataOpsExpr(ops, `COALESCE("data", '{}')`, updateParams, BACKEND_ERR_LABEL) ??
@@ -711,13 +713,16 @@ export function compileUpdate(
   if (update.replaceData) {
     assertJsonSafePayload(update.replaceData, BACKEND_LABEL);
     setClauses.push(`"data" = ?`);
-    params.push(JSON.stringify(update.replaceData));
+    params.push(JSON.stringify(stripUndefinedProperties(update.replaceData)));
   } else if (update.dataOps && update.dataOps.length > 0) {
+    const effectiveOps = [];
     for (const op of update.dataOps) {
+      if (!op.delete && op.value === undefined) continue;
       if (!op.delete) assertJsonSafePayload(op.value, BACKEND_LABEL);
+      effectiveOps.push(op.delete ? op : { ...op, value: stripUndefinedProperties(op.value) });
     }
     const expr = compileDataOpsExpr(
-      update.dataOps,
+      effectiveOps,
       `COALESCE("data", '{}')`,
       params,
       BACKEND_ERR_LABEL,
