@@ -1,0 +1,10 @@
+{
+  "requiredChecks": [
+    "Lint + typecheck",
+    "Unit tests",
+    "Unit tests (Node 22)",
+    "Integration tests (Firestore emulator)",
+    "Integration tests (SQLite backend)",
+    "Build library"
+  ]
+}
