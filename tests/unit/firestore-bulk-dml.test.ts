@@ -439,3 +439,56 @@ describe('runFirestorePipelineUpdate — exotic-key alias encoding', () => {
     expect(aliases).toContain('data.`kebab-key`');
   });
 });
+
+describe('runFirestorePipelineUpdate — undefined property normalization', () => {
+  it('omits undefined keys without emitting destructive empty-object transforms and strips undefined inside terminal arrays without mutating caller input', async () => {
+    const { db, calls } = makeFakeDb([2]);
+    const patchData: Record<string, unknown> = {
+      status: 'active',
+      optionalNote: undefined,
+      meta: { city: undefined },
+      stops: [
+        { label: 'Start', note: undefined },
+        { label: 'End', note: 'Peak' },
+      ],
+    };
+
+    const result = await runFirestorePipelineUpdate(
+      db as never,
+      'graph',
+      [{ field: 'aType', op: '==', value: 'tour' }],
+      { data: patchData },
+    );
+    expect(result).toEqual({ deleted: 2, batches: 1, errors: [] });
+
+    const transforms = calls[2].args[0] as TaggedAlias[];
+    const aliases = transforms.map((t) => t.alias);
+    expect(aliases).toEqual(['data.status', 'data.stops', 'updatedAt']);
+
+    const byAlias = new Map(transforms.map((t) => [t.alias, t]));
+    expect(byAlias.get('data.stops')!.expr).toMatchObject({
+      __kind: 'constant',
+      args: [[{ label: 'Start' }, { label: 'End', note: 'Peak' }]],
+    });
+
+    // Caller input must remain untouched.
+    expect('optionalNote' in patchData).toBe(true);
+    expect('city' in (patchData.meta as Record<string, unknown>)).toBe(true);
+    expect('note' in (patchData.stops as Record<string, unknown>[])[0]).toBe(true);
+  });
+
+  it('rejects a patch whose nested keys are all undefined as an empty patch', async () => {
+    const { db } = makeFakeDb([]);
+    await expect(
+      runFirestorePipelineUpdate(
+        db as never,
+        'graph',
+        [{ field: 'aType', op: '==', value: 'tour' }],
+        { data: { meta: { city: undefined } } },
+      ),
+    ).rejects.toMatchObject({
+      code: 'INVALID_QUERY',
+      message: /no field updates/,
+    });
+  });
+});
