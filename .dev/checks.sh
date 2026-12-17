@@ -4,6 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CI=true
 
+if ! command -v pnpm >/dev/null 2>&1; then
+  corepack enable
+fi
+
 unit_test_count=$(find tests/unit -type f \( -name '*.test.ts' -o -name '*.test.tsx' -o -name '*.test.mjs' \) 2>/dev/null | wc -l | tr -d ' ')
 if [ "${unit_test_count}" -eq 0 ]; then
   echo "checks: no unit tests discovered under tests/unit" >&2
