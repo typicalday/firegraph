@@ -26,7 +26,8 @@
  *     `json_remove(data, '$.a.b.c')`.
  */
 
-import { isTaggedValue, SERIALIZATION_TAG } from './serialization-tag.js';
+import { isPlainObject, stripUndefinedProperties } from './normalize.js';
+import { SERIALIZATION_TAG } from './serialization-tag.js';
 
 // ---------------------------------------------------------------------------
 // Public sentinel
@@ -65,19 +66,6 @@ export function isDeleteSentinel(value: unknown): value is DeleteSentinel {
 // Terminal-detection helpers
 // ---------------------------------------------------------------------------
 
-const FIRESTORE_TERMINAL_CTOR = new Set([
-  'Timestamp',
-  'GeoPoint',
-  'VectorValue',
-  'DocumentReference',
-  'FieldValue',
-  'NumericIncrementTransform',
-  'ArrayUnionTransform',
-  'ArrayRemoveTransform',
-  'ServerTimestampTransform',
-  'DeleteTransform',
-]);
-
 /**
  * Should this value be written as a single terminal op (no recursion)?
  *
@@ -86,21 +74,7 @@ const FIRESTORE_TERMINAL_CTOR = new Set([
  * types, tagged serialization payloads — is terminal.
  */
 export function isTerminalValue(value: unknown): boolean {
-  if (value === null) return true;
-  const t = typeof value;
-  if (t !== 'object') return true;
-  if (Array.isArray(value)) return true;
-  // Tagged serialization payloads carry the SERIALIZATION_TAG sentinel and
-  // should be persisted whole — never split into per-field ops.
-  if (isTaggedValue(value)) return true;
-  const proto = Object.getPrototypeOf(value);
-  if (proto === null || proto === Object.prototype) return false;
-  // Class instances — Firestore types or anything else exotic.
-  const ctor = (value as { constructor?: { name?: string } }).constructor;
-  if (ctor && typeof ctor.name === 'string' && FIRESTORE_TERMINAL_CTOR.has(ctor.name)) return true;
-  // Unknown class instance: treat as terminal. Recursing into a class
-  // instance is almost always wrong (Map, Set, Date, Buffer...).
-  return true;
+  return !isPlainObject(value);
 }
 
 // ---------------------------------------------------------------------------
@@ -196,18 +170,15 @@ function walkForDeleteSentinels(
     return;
   }
   if (typeof node !== 'object') return;
-  if (isTaggedValue(node)) return;
   if (Array.isArray(node)) {
     for (let i = 0; i < node.length; i++) {
       walkForDeleteSentinels(node[i], [...path, String(i)], { kind: 'array', index: i }, visit);
     }
     return;
   }
-  const proto = Object.getPrototypeOf(node);
-  if (proto !== null && proto !== Object.prototype) return;
-  const obj = node as Record<string, unknown>;
-  for (const key of Object.keys(obj)) {
-    walkForDeleteSentinels(obj[key], [...path, key], { kind: 'object' }, visit);
+  if (!isPlainObject(node)) return;
+  for (const key of Object.keys(node)) {
+    walkForDeleteSentinels(node[key], [...path, key], { kind: 'object' }, visit);
   }
 }
 
@@ -318,6 +289,9 @@ function walk(node: unknown, path: string[], out: DataPathOp[]): void {
     // can't happen.
     if (Array.isArray(node)) {
       assertNoDeleteSentinelsInArrayValue(node, path);
+      assertSafePath(path);
+      out.push({ path: [...path], value: stripUndefinedProperties(node), delete: false });
+      return;
     }
     assertSafePath(path);
     out.push({ path: [...path], value: node, delete: false });

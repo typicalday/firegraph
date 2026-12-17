@@ -15,6 +15,12 @@ import Database from 'better-sqlite3';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import type {
+  DurableObjectIdLike,
+  FiregraphNamespace,
+  FiregraphStub,
+} from '../../src/cloudflare/backend.js';
+import { createDOClient } from '../../src/cloudflare/client.js';
+import type {
   DOSqlCursor,
   DOSqlExecutor,
   DOStorage,
@@ -22,8 +28,10 @@ import type {
 } from '../../src/cloudflare/do.js';
 import { FiregraphDO } from '../../src/cloudflare/do.js';
 import { computeEdgeDocId, computeNodeDocId } from '../../src/docid.js';
+import { ValidationError } from '../../src/errors.js';
 import { NODE_RELATION } from '../../src/internal/constants.js';
-import { flattenPatch } from '../../src/internal/write-plan.js';
+import { deleteField, flattenPatch } from '../../src/internal/write-plan.js';
+import { createRegistry } from '../../src/registry.js';
 // ---------------------------------------------------------------------------
 // Fake DO storage backed by better-sqlite3.
 //
@@ -618,5 +626,204 @@ describe('FiregraphDO — cascade + bulk + destroy', () => {
     await doInstance._fgDestroy();
     const count = (db.prepare('SELECT COUNT(*) as n FROM firegraph').get() as { n: number }).n;
     expect(count).toBe(0);
+  });
+});
+
+describe('FiregraphDO + createDOClient — undefined property normalization & validation', () => {
+  const athleteSchema = {
+    type: 'object',
+    required: ['profile'],
+    properties: {
+      athleteWeightKg: { type: 'number' },
+      recordedAt: { type: 'object' },
+      profile: {
+        type: 'object',
+        required: ['firstName'],
+        properties: {
+          firstName: { type: 'string' },
+          city: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      stops: {
+        type: 'array',
+        items: {
+          type: 'object',
+          required: ['label'],
+          properties: {
+            label: { type: 'string' },
+            note: { type: 'string' },
+          },
+          additionalProperties: false,
+        },
+      },
+    },
+    additionalProperties: false,
+  };
+
+  const edgeSchema = {
+    type: 'object',
+    required: ['role'],
+    properties: {
+      role: { type: 'string' },
+      note: { type: 'string' },
+      assignedAt: { type: 'object' },
+    },
+    additionalProperties: false,
+  };
+
+  function makeDONamespace(): FiregraphNamespace {
+    const instances = new Map<string, FiregraphDO>();
+    return {
+      idFromName(name: string): DurableObjectIdLike {
+        return { toString: () => name };
+      },
+      get(id: DurableObjectIdLike): FiregraphStub {
+        const key = id.toString();
+        let inst = instances.get(key);
+        if (!inst) {
+          inst = setupDO().doInstance;
+          instances.set(key, inst);
+        }
+        return inst as unknown as FiregraphStub;
+      },
+    };
+  }
+
+  it('normalizes putNode/putEdge/replaceNode/replaceEdge/updateNode/updateEdge and batch with undefined optional properties and Date fields', async () => {
+    const registry = createRegistry([
+      { aType: 'athlete', axbType: 'is', bType: 'athlete', jsonSchema: athleteSchema },
+      { aType: 'athlete', axbType: 'coaches', bType: 'athlete', jsonSchema: edgeSchema },
+    ]);
+    const client = createDOClient(makeDONamespace(), 'main', { registry });
+    const recordedAt = new Date('2026-04-24T10:00:00.000Z');
+
+    const nodeInput = {
+      athleteWeightKg: undefined,
+      recordedAt,
+      profile: { firstName: 'Alex', city: undefined },
+      stops: [{ label: 'Start', note: undefined }],
+    };
+    const edgeInput = { role: 'head', note: undefined, assignedAt: recordedAt };
+
+    await client.putNode('athlete', 'a1', nodeInput);
+    await client.putNode('athlete', 'a2', {
+      athleteWeightKg: 72,
+      profile: { firstName: 'Sam', city: 'Rome' },
+    });
+    await client.putEdge('athlete', 'a1', 'coaches', 'athlete', 'a2', edgeInput);
+
+    // Caller input untouched.
+    expect('athleteWeightKg' in nodeInput).toBe(true);
+    expect('city' in nodeInput.profile).toBe(true);
+    expect('note' in nodeInput.stops[0]).toBe(true);
+    expect('note' in edgeInput).toBe(true);
+
+    expect((await client.getNode('a1'))!.data).toEqual({
+      recordedAt: recordedAt.toISOString(),
+      profile: { firstName: 'Alex' },
+      stops: [{ label: 'Start' }],
+    });
+    expect((await client.getEdge('a1', 'coaches', 'a2'))!.data).toEqual({
+      role: 'head',
+      assignedAt: recordedAt.toISOString(),
+    });
+
+    // updateNode with all-undefined nested object preserves existing siblings;
+    // deleteField() deletes only the targeted field.
+    await client.updateNode('a2', {
+      athleteWeightKg: deleteField(),
+      profile: { city: undefined },
+      stops: [{ label: 'Mid', note: undefined }],
+    });
+    expect((await client.getNode('a2'))!.data).toEqual({
+      profile: { firstName: 'Sam', city: 'Rome' },
+      stops: [{ label: 'Mid' }],
+    });
+
+    await client.replaceNode('athlete', 'a2', {
+      athleteWeightKg: undefined,
+      recordedAt,
+      profile: { firstName: 'Sam-Replaced', city: undefined },
+    });
+    expect((await client.getNode('a2'))!.data).toEqual({
+      recordedAt: recordedAt.toISOString(),
+      profile: { firstName: 'Sam-Replaced' },
+    });
+
+    await client.replaceEdge('athlete', 'a1', 'coaches', 'athlete', 'a2', {
+      role: 'assistant',
+      note: undefined,
+    });
+    expect((await client.getEdge('a1', 'coaches', 'a2'))!.data).toEqual({ role: 'assistant' });
+
+    await client.updateEdge('a1', 'coaches', 'a2', {
+      note: undefined,
+      role: 'mentor',
+    });
+    expect((await client.getEdge('a1', 'coaches', 'a2'))!.data).toEqual({ role: 'mentor' });
+
+    // Batch with undefined optional properties and Date.
+    const batch = client.batch();
+    await batch.putNode('athlete', 'b1', {
+      athleteWeightKg: undefined,
+      recordedAt,
+      profile: { firstName: 'BatchDO', city: undefined },
+    });
+    await batch.putEdge('athlete', 'b1', 'coaches', 'athlete', 'a2', {
+      role: 'batch-coach',
+      note: undefined,
+    });
+    await batch.updateNode('b1', {
+      stops: [{ label: 'BatchStop', note: undefined }],
+    });
+    await batch.commit();
+
+    expect((await client.getNode('b1'))!.data).toEqual({
+      recordedAt: recordedAt.toISOString(),
+      profile: { firstName: 'BatchDO' },
+      stops: [{ label: 'BatchStop' }],
+    });
+    expect((await client.getEdge('b1', 'coaches', 'a2'))!.data).toEqual({ role: 'batch-coach' });
+  });
+
+  it('enforces deleteField() guards and strict schema validation through createDOClient', async () => {
+    const registry = createRegistry([
+      { aType: 'athlete', axbType: 'is', bType: 'athlete', jsonSchema: athleteSchema },
+    ]);
+    const client = createDOClient(makeDONamespace(), 'main', { registry });
+
+    await expect(
+      client.putNode('athlete', 'a1', {
+        athleteWeightKg: undefined,
+        profile: { firstName: 'Alex', city: deleteField() },
+      }),
+    ).rejects.toThrow(/deleteField\(\) sentinel/);
+
+    await expect(
+      client.replaceNode('athlete', 'a1', {
+        athleteWeightKg: undefined,
+        profile: { firstName: 'Alex', city: deleteField() },
+      }),
+    ).rejects.toThrow(/deleteField\(\) sentinel/);
+
+    await expect(
+      client.putNode('athlete', 'a1', {
+        profile: { firstName: undefined },
+      }),
+    ).rejects.toThrow(ValidationError);
+
+    await expect(
+      client.putNode('athlete', 'a1', {
+        profile: { firstName: 'Alex', city: 123 },
+      }),
+    ).rejects.toThrow(ValidationError);
+
+    await expect(
+      client.putNode('athlete', 'a1', {
+        profile: { firstName: 'Alex' },
+        unknownKey: 'x',
+      }),
+    ).rejects.toThrow(ValidationError);
   });
 });

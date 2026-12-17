@@ -149,8 +149,9 @@ export function createRegistry(input: RegistryEntry[] | DiscoveryResult): GraphR
           rec.validate(data);
         } catch (err: unknown) {
           if (err instanceof ValidationError) throw err;
+          const detail = (err instanceof Error ? err.message : String(err)).trim();
           throw new ValidationError(
-            `Data validation failed for (${aType}) -[${axbType}]-> (${bType})`,
+            `Data validation failed for (${aType}) -[${axbType}]-> (${bType})${detail ? `: ${detail}` : ''}`,
             err,
           );
         }

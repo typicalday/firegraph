@@ -1,6 +1,7 @@
 import { computeEdgeDocId, computeNodeDocId } from './docid.js';
 import type { BatchBackend, WritableRecord } from './internal/backend.js';
 import { NODE_RELATION } from './internal/constants.js';
+import { stripUndefinedProperties } from './internal/normalize.js';
 import { assertNoDeleteSentinels, flattenPatch } from './internal/write-plan.js';
 import type { GraphBatch, GraphRegistry } from './types.js';
 
@@ -71,7 +72,7 @@ export class GraphBatchImpl implements GraphBatch {
       this.registry.validate(aType, NODE_RELATION, aType, data, this.scopePath);
     }
     const docId = computeNodeDocId(uid);
-    const record = buildWritableNodeRecord(aType, uid, data);
+    const record = buildWritableNodeRecord(aType, uid, stripUndefinedProperties(data));
     if (this.registry) {
       const entry = this.registry.lookup(aType, NODE_RELATION, aType);
       if (entry?.schemaVersion && entry.schemaVersion > 0) {
@@ -95,7 +96,14 @@ export class GraphBatchImpl implements GraphBatch {
       this.registry.validate(aType, axbType, bType, data, this.scopePath);
     }
     const docId = computeEdgeDocId(aUid, axbType, bUid);
-    const record = buildWritableEdgeRecord(aType, aUid, axbType, bType, bUid, data);
+    const record = buildWritableEdgeRecord(
+      aType,
+      aUid,
+      axbType,
+      bType,
+      bUid,
+      stripUndefinedProperties(data),
+    );
     if (this.registry) {
       const entry = this.registry.lookup(aType, axbType, bType);
       if (entry?.schemaVersion && entry.schemaVersion > 0) {

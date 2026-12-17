@@ -17,6 +17,7 @@
 import { type OutputUnit, type Schema, Validator } from '@cfworker/json-schema';
 
 import { ValidationError } from './errors.js';
+import { stripUndefinedProperties } from './internal/normalize.js';
 
 // ---------------------------------------------------------------------------
 // FieldMeta types (previously in editor/server/schema-introspect.ts)
@@ -84,7 +85,7 @@ export function compileSchema(schema: object, label?: string): (data: unknown) =
   // `dereference()` inside the validator will throw at construction.
   const validator = new Validator(schema as Schema, '2020-12', false);
   return (data: unknown) => {
-    const result = validator.validate(data);
+    const result = validator.validate(stripUndefinedProperties(data));
     if (!result.valid) {
       const total = result.errors.length;
       const head = result.errors.slice(0, MAX_RENDERED_ERRORS).map(formatError).join('; ');

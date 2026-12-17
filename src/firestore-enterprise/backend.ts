@@ -65,6 +65,7 @@ import { runFirestoreFindEdgesProjected } from '../internal/firestore-projection
 import { runFirestoreEngineTraversal } from '../internal/firestore-traverse.js';
 import { buildFirestoreUpdateArgs } from '../internal/firestore-update.js';
 import { runFirestoreFindNearest } from '../internal/firestore-vector.js';
+import { stripUndefinedProperties } from '../internal/normalize.js';
 import { buildEdgeQueryPlan } from '../query.js';
 import type {
   AggregateSpec,
@@ -267,7 +268,7 @@ function stampWritableRecord(record: WritableRecord): Record<string, unknown> {
     axbType: record.axbType,
     bType: record.bType,
     bUid: record.bUid,
-    data: record.data,
+    data: stripUndefinedProperties(record.data),
     createdAt: now,
     updatedAt: now,
   };

@@ -2,6 +2,7 @@ import { computeEdgeDocId, computeNodeDocId } from './docid.js';
 import { QuerySafetyError } from './errors.js';
 import type { TransactionBackend, WritableRecord } from './internal/backend.js';
 import { NODE_RELATION } from './internal/constants.js';
+import { stripUndefinedProperties } from './internal/normalize.js';
 import { assertNoDeleteSentinels, flattenPatch } from './internal/write-plan.js';
 import { migrateRecord, migrateRecords } from './migration.js';
 import { buildEdgeQueryPlan, buildNodeQueryPlan } from './query.js';
@@ -52,7 +53,7 @@ export class GraphTransactionImpl implements GraphTransaction {
     const result = await migrateRecord(record, this.registry, this.globalWriteBack);
     if (result.migrated && result.writeBack !== 'off') {
       await this.backend.updateDoc(docId, {
-        replaceData: result.record.data as Record<string, unknown>,
+        replaceData: stripUndefinedProperties(result.record.data as Record<string, unknown>),
         v: result.record.v,
       });
     }
@@ -66,7 +67,7 @@ export class GraphTransactionImpl implements GraphTransaction {
     const result = await migrateRecord(record, this.registry, this.globalWriteBack);
     if (result.migrated && result.writeBack !== 'off') {
       await this.backend.updateDoc(docId, {
-        replaceData: result.record.data as Record<string, unknown>,
+        replaceData: stripUndefinedProperties(result.record.data as Record<string, unknown>),
         v: result.record.v,
       });
     }
@@ -128,7 +129,7 @@ export class GraphTransactionImpl implements GraphTransaction {
             ? computeNodeDocId(result.record.aUid)
             : computeEdgeDocId(result.record.aUid, result.record.axbType, result.record.bUid);
         await this.backend.updateDoc(docId, {
-          replaceData: result.record.data as Record<string, unknown>,
+          replaceData: stripUndefinedProperties(result.record.data as Record<string, unknown>),
           v: result.record.v,
         });
       }
@@ -177,7 +178,7 @@ export class GraphTransactionImpl implements GraphTransaction {
       this.registry.validate(aType, NODE_RELATION, aType, data, this.scopePath);
     }
     const docId = computeNodeDocId(uid);
-    const record = buildWritableNodeRecord(aType, uid, data);
+    const record = buildWritableNodeRecord(aType, uid, stripUndefinedProperties(data));
     if (this.registry) {
       const entry = this.registry.lookup(aType, NODE_RELATION, aType);
       if (entry?.schemaVersion && entry.schemaVersion > 0) {
@@ -201,7 +202,14 @@ export class GraphTransactionImpl implements GraphTransaction {
       this.registry.validate(aType, axbType, bType, data, this.scopePath);
     }
     const docId = computeEdgeDocId(aUid, axbType, bUid);
-    const record = buildWritableEdgeRecord(aType, aUid, axbType, bType, bUid, data);
+    const record = buildWritableEdgeRecord(
+      aType,
+      aUid,
+      axbType,
+      bType,
+      bUid,
+      stripUndefinedProperties(data),
+    );
     if (this.registry) {
       const entry = this.registry.lookup(aType, axbType, bType);
       if (entry?.schemaVersion && entry.schemaVersion > 0) {

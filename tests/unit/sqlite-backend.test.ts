@@ -18,10 +18,12 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { createGraphClientFromBackend } from '../../src/client.js';
+import { ValidationError } from '../../src/errors.js';
 import { generateId } from '../../src/id.js';
 import type { StorageBackend } from '../../src/internal/backend.js';
 import type { SqliteExecutor, SqliteTxExecutor } from '../../src/internal/sqlite-executor.js';
-import { flattenPatch } from '../../src/internal/write-plan.js';
+import { deleteField, flattenPatch } from '../../src/internal/write-plan.js';
+import { createRegistry } from '../../src/registry.js';
 import { createSqliteBackend } from '../../src/sqlite/backend.js';
 import { catalogTableName, tableForScope } from '../../src/sqlite/catalog.js';
 import type { GraphClient } from '../../src/types.js';
@@ -2711,5 +2713,285 @@ describe('SqliteBackend expand (compileExpand / compileExpandHydrate)', () => {
     const out = await sub.expand!({ sources: [a], axbType: 'wrote' });
     expect(out.edges).toHaveLength(1);
     expect(out.edges[0].bUid).toBe(t);
+  });
+});
+
+describe('SqliteBackend + GraphClient — undefined property normalization & validation', () => {
+  const athleteSchema = {
+    type: 'object',
+    required: ['profile'],
+    properties: {
+      athleteWeightKg: { type: 'number' },
+      recordedAt: { type: 'object' },
+      profile: {
+        type: 'object',
+        required: ['firstName'],
+        properties: {
+          firstName: { type: 'string' },
+          city: { type: 'string' },
+          extra: {
+            type: 'object',
+            properties: { note: { type: 'string' } },
+            additionalProperties: false,
+          },
+        },
+        additionalProperties: false,
+      },
+      stops: {
+        type: 'array',
+        items: {
+          type: 'object',
+          required: ['label'],
+          properties: {
+            label: { type: 'string' },
+            note: { type: 'string' },
+          },
+          additionalProperties: false,
+        },
+      },
+    },
+    additionalProperties: false,
+  };
+
+  const edgeSchema = {
+    type: 'object',
+    required: ['role'],
+    properties: {
+      role: { type: 'string' },
+      note: { type: 'string' },
+      assignedAt: { type: 'object' },
+    },
+    additionalProperties: false,
+  };
+
+  let db: BetterSqliteDb;
+  let client: GraphClient;
+
+  beforeEach(() => {
+    const setup = setupBackend();
+    db = setup.db;
+    const registry = createRegistry([
+      { aType: 'athlete', axbType: 'is', bType: 'athlete', jsonSchema: athleteSchema },
+      { aType: 'athlete', axbType: 'coaches', bType: 'athlete', jsonSchema: edgeSchema },
+    ]);
+    client = createGraphClientFromBackend(setup.backend, { registry });
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('persists putNode/putEdge/replaceNode/replaceEdge/updateNode/updateEdge, batch, and transaction with undefined optional properties and Date fields without mutating caller input', async () => {
+    const recordedAt = new Date('2026-04-24T10:00:00.000Z');
+    const a1 = generateId();
+    const a2 = generateId();
+
+    const nodeInput = {
+      athleteWeightKg: undefined,
+      recordedAt,
+      profile: { firstName: 'Alex', city: undefined, extra: { note: undefined } },
+      stops: [
+        { label: 'Start', note: undefined },
+        { label: 'Finish', note: 'Peak' },
+      ],
+    };
+    const edgeInput = { role: 'head', note: undefined, assignedAt: recordedAt };
+
+    await client.putNode('athlete', a1, nodeInput);
+    await client.putNode('athlete', a2, {
+      athleteWeightKg: undefined,
+      profile: { firstName: 'Sam', city: 'Rome' },
+    });
+    await client.putEdge('athlete', a1, 'coaches', 'athlete', a2, edgeInput);
+
+    // Caller inputs must not be mutated.
+    expect('athleteWeightKg' in nodeInput).toBe(true);
+    expect('city' in nodeInput.profile).toBe(true);
+    expect('note' in nodeInput.profile.extra).toBe(true);
+    expect('note' in nodeInput.stops[0]).toBe(true);
+    expect('note' in edgeInput).toBe(true);
+
+    const storedNode = await client.getNode(a1);
+    expect(storedNode).not.toBeNull();
+    expect(storedNode!.data).toEqual({
+      recordedAt: recordedAt.toISOString(),
+      profile: { firstName: 'Alex', extra: {} },
+      stops: [{ label: 'Start' }, { label: 'Finish', note: 'Peak' }],
+    });
+    expect('athleteWeightKg' in storedNode!.data).toBe(false);
+    expect('city' in (storedNode!.data.profile as Record<string, unknown>)).toBe(false);
+
+    const storedEdge = await client.getEdge(a1, 'coaches', a2);
+    expect(storedEdge).not.toBeNull();
+    expect(storedEdge!.data).toEqual({
+      role: 'head',
+      assignedAt: recordedAt.toISOString(),
+    });
+    expect('note' in storedEdge!.data).toBe(false);
+
+    // Merge putNode preserves untouched siblings when optional keys are undefined.
+    await client.putNode('athlete', a2, {
+      athleteWeightKg: 70,
+      profile: { firstName: 'Sam', city: undefined },
+    });
+    const mergedA2 = await client.getNode(a2);
+    expect(mergedA2!.data).toEqual({
+      athleteWeightKg: 70,
+      profile: { firstName: 'Sam', city: 'Rome' },
+    });
+
+    // updateNode with all-undefined nested object preserves existing profile siblings.
+    await client.updateNode(a2, {
+      athleteWeightKg: undefined,
+      profile: { city: undefined },
+      stops: [{ label: 'Mid', note: undefined }],
+    });
+    const updatedA2 = await client.getNode(a2);
+    expect(updatedA2!.data).toEqual({
+      athleteWeightKg: 70,
+      profile: { firstName: 'Sam', city: 'Rome' },
+      stops: [{ label: 'Mid' }],
+    });
+
+    // updateNode with deleteField() + undefined deletes only the target field.
+    await client.updateNode(a2, {
+      athleteWeightKg: deleteField(),
+      profile: { city: undefined },
+    });
+    const afterDelete = await client.getNode(a2);
+    expect(afterDelete!.data).toEqual({
+      profile: { firstName: 'Sam', city: 'Rome' },
+      stops: [{ label: 'Mid' }],
+    });
+
+    // replaceNode and replaceEdge strip undefined and replace wholesale.
+    await client.replaceNode('athlete', a2, {
+      athleteWeightKg: undefined,
+      recordedAt,
+      profile: { firstName: 'Sam-Replaced', city: undefined },
+    });
+    expect((await client.getNode(a2))!.data).toEqual({
+      recordedAt: recordedAt.toISOString(),
+      profile: { firstName: 'Sam-Replaced' },
+    });
+
+    await client.replaceEdge('athlete', a1, 'coaches', 'athlete', a2, {
+      role: 'assistant',
+      note: undefined,
+    });
+    expect((await client.getEdge(a1, 'coaches', a2))!.data).toEqual({ role: 'assistant' });
+
+    await client.updateEdge(a1, 'coaches', a2, {
+      note: undefined,
+      role: 'mentor',
+    });
+    expect((await client.getEdge(a1, 'coaches', a2))!.data).toEqual({ role: 'mentor' });
+
+    // Batch write with undefined optional properties and Date fields.
+    const b1 = generateId();
+    const batch = client.batch();
+    await batch.putNode('athlete', b1, {
+      athleteWeightKg: undefined,
+      recordedAt,
+      profile: { firstName: 'BatchUser', city: undefined },
+    });
+    await batch.putEdge('athlete', b1, 'coaches', 'athlete', a2, {
+      role: 'batch-coach',
+      note: undefined,
+    });
+    await batch.updateNode(b1, {
+      stops: [{ label: 'BatchStop', note: undefined }],
+    });
+    await batch.commit();
+
+    expect((await client.getNode(b1))!.data).toEqual({
+      recordedAt: recordedAt.toISOString(),
+      profile: { firstName: 'BatchUser' },
+      stops: [{ label: 'BatchStop' }],
+    });
+    expect((await client.getEdge(b1, 'coaches', a2))!.data).toEqual({ role: 'batch-coach' });
+
+    // Transaction write with undefined optional properties and Date fields.
+    const t1 = generateId();
+    await client.runTransaction(async (tx) => {
+      await tx.putNode('athlete', t1, {
+        athleteWeightKg: undefined,
+        recordedAt,
+        profile: { firstName: 'TxUser', city: undefined },
+      });
+      await tx.putEdge('athlete', t1, 'coaches', 'athlete', a2, {
+        role: 'tx-coach',
+        note: undefined,
+      });
+      await tx.updateNode(t1, {
+        profile: { city: undefined },
+        stops: [{ label: 'TxStop', note: undefined }],
+      });
+    });
+
+    expect((await client.getNode(t1))!.data).toEqual({
+      recordedAt: recordedAt.toISOString(),
+      profile: { firstName: 'TxUser' },
+      stops: [{ label: 'TxStop' }],
+    });
+    expect((await client.getEdge(t1, 'coaches', a2))!.data).toEqual({ role: 'tx-coach' });
+  });
+
+  it('rejects deleteField() on put*/replace*, and enforces required, type, and additionalProperties validation', async () => {
+    const uid = generateId();
+    const target = generateId();
+
+    await expect(
+      client.putNode('athlete', uid, {
+        athleteWeightKg: undefined,
+        profile: { firstName: 'Alex', city: deleteField() },
+      }),
+    ).rejects.toThrow(/deleteField\(\) sentinel/);
+
+    await expect(
+      client.replaceNode('athlete', uid, {
+        athleteWeightKg: undefined,
+        profile: { firstName: 'Alex', city: deleteField() },
+      }),
+    ).rejects.toThrow(/deleteField\(\) sentinel/);
+
+    await expect(
+      client.putEdge('athlete', uid, 'coaches', 'athlete', target, {
+        role: 'head',
+        note: undefined,
+        drop: deleteField(),
+      }),
+    ).rejects.toThrow(/deleteField\(\) sentinel/);
+
+    // Required field set to undefined fails with ValidationError.
+    await expect(
+      client.putNode('athlete', uid, {
+        profile: { firstName: undefined },
+      }),
+    ).rejects.toThrow(ValidationError);
+
+    // Invalid type fails with ValidationError.
+    await expect(
+      client.putNode('athlete', uid, {
+        athleteWeightKg: undefined,
+        profile: { firstName: 'Alex', city: 123 },
+      }),
+    ).rejects.toThrow(ValidationError);
+
+    // Defined unknown key fails additionalProperties: false.
+    await expect(
+      client.putNode('athlete', uid, {
+        profile: { firstName: 'Alex' },
+        unknownKey: 'x',
+      }),
+    ).rejects.toThrow(ValidationError);
+
+    // Undefined unknown key is omitted like an absent property and succeeds.
+    await expect(
+      client.putNode('athlete', uid, {
+        profile: { firstName: 'Alex', extraUnknown: undefined },
+        unknownKey: undefined,
+      }),
+    ).resolves.toBeUndefined();
   });
 });
