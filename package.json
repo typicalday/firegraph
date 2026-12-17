@@ -127,7 +127,7 @@
     "skills"
   ],
   "scripts": {
-    "prepare": "husky && tsup && (npm run build:editor || true)",
+    "prepare": "([ -n \"${CI:-}\" ] || [ \"${HUSKY:-}\" = 0 ] || git rev-parse --abbrev-ref HEAD 2>/dev/null | grep -q '^flow-' || husky) && tsup && (npm run build:editor || true)",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "eslint .",
