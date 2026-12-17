@@ -571,4 +571,190 @@ describe('createRegistry', () => {
       expect(Object.isFrozen(topology)).toBe(true);
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // Undefined normalization & unexpected validator error surfacing
+  // ---------------------------------------------------------------------------
+
+  describe('undefined normalization and unexpected validator errors', () => {
+    const athleteSchema = {
+      type: 'object',
+      required: ['profile'],
+      properties: {
+        athleteWeightKg: { type: 'number' },
+        recordedAt: { type: 'object' },
+        count: { type: 'number' },
+        tags: { type: 'array', items: { type: 'string' } },
+        profile: {
+          type: 'object',
+          required: ['firstName'],
+          properties: {
+            firstName: { type: 'string' },
+            city: { type: 'string' },
+          },
+          additionalProperties: false,
+        },
+      },
+      additionalProperties: false,
+    };
+
+    it('accepts top-level and nested undefined optional properties alongside Date fields', () => {
+      const registry = createRegistry([
+        { aType: 'athlete', axbType: 'is', bType: 'athlete', jsonSchema: athleteSchema },
+      ]);
+      const recordedAt = new Date('2026-04-24T10:00:00Z');
+      expect(() =>
+        registry.validate('athlete', 'is', 'athlete', {
+          athleteWeightKg: undefined,
+          recordedAt,
+          profile: { firstName: 'Alex', city: undefined },
+        }),
+      ).not.toThrow();
+    });
+
+    it('rejects required fields set to undefined', () => {
+      const registry = createRegistry([
+        { aType: 'athlete', axbType: 'is', bType: 'athlete', jsonSchema: athleteSchema },
+      ]);
+      expect(() =>
+        registry.validate('athlete', 'is', 'athlete', {
+          profile: { firstName: undefined },
+        }),
+      ).toThrow(ValidationError);
+    });
+
+    it('wraps real @cfworker/json-schema unsupported-type throws (bigint and [undefined]) with detail message and attached err', () => {
+      const registry = createRegistry([
+        { aType: 'athlete', axbType: 'is', bType: 'athlete', jsonSchema: athleteSchema },
+      ]);
+
+      try {
+        registry.validate('athlete', 'is', 'athlete', {
+          count: 1n,
+          profile: { firstName: 'Alex' },
+        });
+        expect.fail('Should have thrown');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ValidationError);
+        const ve = err as ValidationError;
+        expect(ve.message).toBe(
+          'Data validation failed for (athlete) -[is]-> (athlete): Instances of "bigint" type are not supported.',
+        );
+        expect(ve.details).toBeInstanceOf(Error);
+        expect((ve.details as Error).message).toBe('Instances of "bigint" type are not supported.');
+      }
+
+      try {
+        registry.validate('athlete', 'is', 'athlete', {
+          tags: [undefined],
+          profile: { firstName: 'Alex' },
+        });
+        expect.fail('Should have thrown');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ValidationError);
+        const ve = err as ValidationError;
+        expect(ve.message).toBe(
+          'Data validation failed for (athlete) -[is]-> (athlete): Instances of "undefined" type are not supported.',
+        );
+        expect(ve.details).toBeInstanceOf(Error);
+        expect((ve.details as Error).message).toBe(
+          'Instances of "undefined" type are not supported.',
+        );
+      }
+    });
+
+    it('surfaces custom unexpected Error message in ValidationError.message and preserves original error in details', () => {
+      const registry = createRegistry([
+        { aType: 'tour', axbType: 'is', bType: 'tour', jsonSchema: tourSchema },
+      ]);
+      const boom = new Error('custom validator crash');
+      const data = {};
+      Object.defineProperty(data, 'name', {
+        enumerable: true,
+        get() {
+          throw boom;
+        },
+      });
+
+      try {
+        registry.validate('tour', 'is', 'tour', data);
+        expect.fail('Should have thrown');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ValidationError);
+        const ve = err as ValidationError;
+        expect(ve.message).toBe(
+          'Data validation failed for (tour) -[is]-> (tour): custom validator crash',
+        );
+        expect(ve.details).toBe(boom);
+      }
+    });
+
+    it('omits dangling colon suffix when unexpected Error message is empty or whitespace', () => {
+      const registry = createRegistry([
+        { aType: 'tour', axbType: 'is', bType: 'tour', jsonSchema: tourSchema },
+      ]);
+      const emptyErr = new Error('');
+      const dataEmpty = {};
+      Object.defineProperty(dataEmpty, 'name', {
+        enumerable: true,
+        get() {
+          throw emptyErr;
+        },
+      });
+
+      try {
+        registry.validate('tour', 'is', 'tour', dataEmpty);
+        expect.fail('Should have thrown');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ValidationError);
+        const ve = err as ValidationError;
+        expect(ve.message).toBe('Data validation failed for (tour) -[is]-> (tour)');
+        expect(ve.details).toBe(emptyErr);
+      }
+
+      const spaceErr = new Error('   ');
+      const dataSpace = {};
+      Object.defineProperty(dataSpace, 'name', {
+        enumerable: true,
+        get() {
+          throw spaceErr;
+        },
+      });
+
+      try {
+        registry.validate('tour', 'is', 'tour', dataSpace);
+        expect.fail('Should have thrown');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ValidationError);
+        const ve = err as ValidationError;
+        expect(ve.message).toBe('Data validation failed for (tour) -[is]-> (tour)');
+        expect(ve.details).toBe(spaceErr);
+      }
+    });
+
+    it('surfaces non-Error thrown values via String(err)', () => {
+      const registry = createRegistry([
+        { aType: 'tour', axbType: 'is', bType: 'tour', jsonSchema: tourSchema },
+      ]);
+      const data = {};
+      Object.defineProperty(data, 'name', {
+        enumerable: true,
+        get() {
+          throw 'unexpected string failure';
+        },
+      });
+
+      try {
+        registry.validate('tour', 'is', 'tour', data);
+        expect.fail('Should have thrown');
+      } catch (err) {
+        expect(err).toBeInstanceOf(ValidationError);
+        const ve = err as ValidationError;
+        expect(ve.message).toBe(
+          'Data validation failed for (tour) -[is]-> (tour): unexpected string failure',
+        );
+        expect(ve.details).toBe('unexpected string failure');
+      }
+    });
+  });
 });

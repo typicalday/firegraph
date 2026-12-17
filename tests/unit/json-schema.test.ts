@@ -1,6 +1,8 @@
+import { Timestamp } from '@google-cloud/firestore';
 import { describe, expect, it } from 'vitest';
 
 import { ValidationError } from '../../src/errors.js';
+import { deleteField } from '../../src/internal/write-plan.js';
 import { compileSchema, jsonSchemaToFieldMeta } from '../../src/json-schema.js';
 
 describe('compileSchema', () => {
@@ -187,6 +189,156 @@ describe('compileSchema', () => {
     });
     expect(() => validate({ ts: '2026-04-24T10:00:00Z' })).not.toThrow();
     expect(() => validate({ ts: 'yesterday' })).toThrow(ValidationError);
+  });
+
+  describe('undefined plain-object property normalization', () => {
+    const athleteSchema = {
+      type: 'object',
+      required: ['profile'],
+      properties: {
+        athleteWeightKg: { type: 'number' },
+        recordedAt: { type: 'object' },
+        syncedAt: { type: 'object' },
+        avatar: { type: 'object' },
+        custom: { type: 'object' },
+        profile: {
+          type: 'object',
+          required: ['firstName'],
+          properties: {
+            firstName: { type: 'string' },
+            city: { type: 'string' },
+            emergency: {
+              type: 'object',
+              properties: {
+                phone: { type: 'string' },
+              },
+              additionalProperties: false,
+            },
+          },
+          additionalProperties: false,
+        },
+        stops: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['label'],
+            properties: {
+              label: { type: 'string' },
+              note: { type: 'string' },
+            },
+            additionalProperties: false,
+          },
+        },
+      },
+      additionalProperties: false,
+    };
+
+    it('omits top-level, nested, and array-element undefined properties while preserving non-plain objects without mutating caller input', () => {
+      class CustomBox {
+        value = 42;
+        optionalField: string | undefined = undefined;
+      }
+
+      const validate = compileSchema(athleteSchema);
+      const recordedAt = new Date('2026-04-24T10:00:00Z');
+      const syncedAt = Timestamp.fromMillis(1700000000000);
+      const avatar = new Uint8Array([1, 2, 3]);
+      const custom = new CustomBox();
+      const input = {
+        athleteWeightKg: undefined,
+        recordedAt,
+        syncedAt,
+        avatar,
+        custom,
+        profile: {
+          firstName: 'Alex',
+          city: undefined,
+          emergency: { phone: undefined },
+        },
+        stops: [
+          { label: 'Start', note: undefined },
+          { label: 'Finish', note: 'Peak' },
+        ],
+      };
+
+      expect(() => validate(input)).not.toThrow();
+
+      // Caller input and nested containers must not be mutated.
+      expect('athleteWeightKg' in input).toBe(true);
+      expect(input.athleteWeightKg).toBeUndefined();
+      expect('city' in input.profile).toBe(true);
+      expect(input.profile.city).toBeUndefined();
+      expect('phone' in input.profile.emergency).toBe(true);
+      expect(input.profile.emergency.phone).toBeUndefined();
+      expect('note' in input.stops[0]).toBe(true);
+      expect(input.stops[0].note).toBeUndefined();
+
+      // Non-plain object references and their own properties stay intact.
+      expect(input.recordedAt).toBe(recordedAt);
+      expect(input.syncedAt).toBe(syncedAt);
+      expect(input.avatar).toBe(avatar);
+      expect(input.custom).toBe(custom);
+      expect('optionalField' in input.custom).toBe(true);
+      expect(input.custom.optionalField).toBeUndefined();
+    });
+
+    it('still rejects required fields set to undefined (top-level and nested)', () => {
+      const validateTop = compileSchema({
+        type: 'object',
+        required: ['firstName'],
+        properties: { firstName: { type: 'string' } },
+        additionalProperties: false,
+      });
+      expect(() => validateTop({ firstName: undefined })).toThrow(ValidationError);
+
+      const validateNested = compileSchema(athleteSchema);
+      expect(() => validateNested({ profile: { firstName: undefined } })).toThrow(ValidationError);
+      expect(() => validateNested({ profile: undefined })).toThrow(ValidationError);
+    });
+
+    it('still rejects invalid types alongside omitted undefined fields', () => {
+      const validate = compileSchema(athleteSchema);
+      expect(() =>
+        validate({
+          athleteWeightKg: undefined,
+          profile: { firstName: 'Alex', city: 123 },
+        }),
+      ).toThrow(ValidationError);
+    });
+
+    it('still rejects defined unknown keys under additionalProperties: false', () => {
+      const validate = compileSchema(athleteSchema);
+      expect(() =>
+        validate({
+          profile: { firstName: 'Alex' },
+          unknownKey: 'x',
+        }),
+      ).toThrow(ValidationError);
+      expect(() =>
+        validate({
+          profile: { firstName: 'Alex', extra: 'x' },
+        }),
+      ).toThrow(ValidationError);
+    });
+
+    it('omits undefined unknown keys like absent properties under additionalProperties: false', () => {
+      const validate = compileSchema(athleteSchema);
+      expect(() =>
+        validate({
+          profile: { firstName: 'Alex', extra: undefined },
+          unknownKey: undefined,
+        }),
+      ).not.toThrow();
+    });
+
+    it('preserves DELETE_FIELD sentinels rather than omitting them as undefined', () => {
+      const validate = compileSchema({
+        type: 'object',
+        properties: { city: { type: 'string' } },
+        additionalProperties: false,
+      });
+      expect(() => validate({ city: deleteField() })).toThrow(/symbol/i);
+    });
   });
 });
 
